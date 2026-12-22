@@ -1,0 +1,53 @@
+name: notesapp
+
+services:
+  db:
+    build: ./database
+    container_name: notesapp-db
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: appdb
+      POSTGRES_USER: appuser
+      POSTGRES_PASSWORD: ${DB_PASS:?Copy .env.example to .env first}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    networks:
+      - notesapp-net
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U appuser -d appdb"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  backend:
+    build: ./backend
+    container_name: notesapp-backend
+    restart: unless-stopped
+    environment:
+      DB_HOST: db
+      DB_PASS: ${DB_PASS}
+      JWT_SECRET: ${JWT_SECRET:?Copy .env.example to .env first}
+    depends_on:
+      db:
+        condition: service_healthy
+    networks:
+      - notesapp-net
+
+  frontend:
+    build: ./frontend
+    container_name: notesapp-frontend
+    restart: unless-stopped
+    ports:
+      - "3000:80"
+    depends_on:
+      backend:
+        condition: service_healthy
+    networks:
+      - notesapp-net
+
+networks:
+  notesapp-net:
+    driver: bridge
+
+volumes:
+  pgdata:

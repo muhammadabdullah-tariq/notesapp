@@ -1,0 +1,138 @@
+name: CI/CD
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+env:
+  DOCKERHUB_USER: abdullahaws019
+
+jobs:
+  build:
+    name: 1. Build (frontend + backend)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Build backend
+        working-directory: backend
+        run: pip install -r requirements.txt && python -m py_compile app.py
+      - name: Build frontend
+        working-directory: frontend
+        run: npm ci && npm run build
+
+  test:
+    name: 2. Automated tests
+    needs: build
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_DB: appdb
+          POSTGRES_USER: appuser
+          POSTGRES_PASSWORD: ci-only-password
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U appuser -d appdb"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Backend API tests
+        env:
+          DB_HOST: localhost
+          DB_PASS: ci-only-password
+          PGPASSWORD: ci-only-password
+        run: |
+          psql -h localhost -U appuser -d appdb -v ON_ERROR_STOP=1 -f database/init.sql
+          cd backend
+          pip install -r requirements-dev.txt
+          python -m pytest -v
+      - name: Frontend unit tests
+        working-directory: frontend
+        run: npm ci && npm test
+
+  docker:
+    name: 3. Docker build and push
+    # Pull requests are built and tested, but only main is published and deployed.
+    if: github.event_name == 'push'
+    needs: test
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        include:
+          - { folder: frontend, image: notesapp-frontend }
+          - { folder: backend, image: notesapp-backend }
+          - { folder: database, image: notesapp-db }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/login-action@v3
+        with:
+          username: ${{ env.DOCKERHUB_USER }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+      - uses: docker/build-push-action@v6
+        with:
+          context: ./${{ matrix.folder }}
+          push: true
+          tags: |
+            ${{ env.DOCKERHUB_USER }}/${{ matrix.image }}:latest
+            ${{ env.DOCKERHUB_USER }}/${{ matrix.image }}:${{ github.sha }}
+
+  deploy:
+    name: 4. Deploy to Kubernetes and run Selenium
+    needs: docker
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      # A temporary staging cluster inside the runner, same config as the local one.
+      - name: Create kind cluster
+        uses: helm/kind-action@v1
+        with:
+          cluster_name: notesapp
+          config: k8s/kind-config.yaml
+      - name: Deploy images from Docker Hub
+        run: bash k8s/deploy.sh "${{ github.sha }}"
+      - name: Check frontend to backend to database
+        run: >-
+          curl --fail --retry 10 --retry-delay 3 --retry-all-errors
+          http://localhost:8080/api/health
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Selenium tests
+        working-directory: selenium-tests
+        env:
+          BASE_URL: http://localhost:8080
+        run: |
+          pip install -r requirements.txt
+          pytest -v --html=selenium-report.html --self-contained-html
+      - name: Save Selenium report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: selenium-report
+          path: selenium-tests/selenium-report.html
+      - name: Show cluster state if something failed
+        if: failure()
+        run: |
+          kubectl -n notesapp get pods,svc
+          kubectl -n notesapp describe pods | tail -60
+          kubectl -n notesapp logs -l app=backend --tail=50
